@@ -39,6 +39,11 @@ def argumentos() -> argparse.Namespace:
         default=[],
         help="CA confiavel adicional (pode repetir)",
     )
+    p.add_argument(
+        "--servername",
+        default=None,
+        help="Nome esperado no SAN/CN do servidor (default: host)",
+    )
     p.add_argument("--pfx", default=None)
     p.add_argument("--senha", default="intro-crypto2026")
 
@@ -106,9 +111,32 @@ def build_context(args: argparse.Namespace) -> ssl.SSLContext:
     else:
         ctx.load_cert_chain(certfile=args.cert, keyfile=args.key)
 
-    ctx.check_hostname = True
+    # check_hostname=False por compatibilidade com os server1.pfx..server4.pfx do AVA
+    # (certs sem SAN compativel com o hostname). Identidade validada manualmente em
+    # validar_identidade_servidor() (SAN ou CN); cadeia ainda exigida via CERT_REQUIRED.
+    ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_REQUIRED
     return ctx
+
+
+def validar_identidade_servidor(cert_srv: dict, esperado: str) -> None:
+    """Compara SAN (DNS/IP) ou, na ausencia de SAN, o CN do subject com `esperado`."""
+    san = cert_srv.get("subjectAltName", ())
+    if san:
+        for tipo, valor in san:
+            if tipo == "DNS" and valor.lower() == esperado.lower():
+                return
+            if tipo == "IP Address" and valor == esperado:
+                return
+        raise ValueError(
+            f"'{esperado}' nao consta no SAN do certificado do servidor: {san}"
+        )
+    cn = extrair_cn(cert_srv.get("subject", ()))
+    if cn.lower() == esperado.lower():
+        return
+    raise ValueError(
+        f"CN do certificado do servidor ('{cn}') nao corresponde a '{esperado}'"
+    )
 
 
 def main() -> int:
@@ -130,10 +158,11 @@ def main() -> int:
     try:
         raw_sock = socket.create_connection((host, PORT), timeout=10.0)
 
-        # server_hostname deve corresponder ao IP ou DNS registrado no SAN do servidor
-        conn = ctx.wrap_socket(raw_sock, server_hostname=host)
+        conn = ctx.wrap_socket(raw_sock, server_hostname=args.servername or host)
 
         cert_srv = conn.getpeercert()
+        validar_identidade_servidor(cert_srv, args.servername or host)
+
         cn_srv = extrair_cn(cert_srv.get("subject", ()))
         cn_ca = extrair_cn(cert_srv.get("issuer", ()))
         print(
@@ -164,6 +193,8 @@ def main() -> int:
         print(f"[ERRO] Falha de conexao com {host}:{PORT}: {e}")
     except KeyboardInterrupt:
         print("\nEncerrado pelo usuario.")
+    except ValueError as e:
+        print(f"[ERRO] Identidade do servidor inválida: {e}")
     finally:
         # O cliente encerra a conexao, conforme especificado no enunciado
         if conn:

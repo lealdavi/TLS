@@ -62,6 +62,52 @@ def _extrair_ca_pfx(caminho_pfx: str, senha: str) -> bytes:
     raise ultimo_erro or ValueError(f"Nenhum certificado encontrado em {caminho_pfx}")
 
 
+def _extrair_par_pfx(caminho_pfx: str, senha: str) -> tuple[str, str]:
+    """Extrai (cert.pem, key.pem) de um .pfx/.p12 usando SOMENTE a senha informada."""
+    fd_cert, cert_tmp = tempfile.mkstemp()
+    fd_key, key_tmp = tempfile.mkstemp()
+    os.close(fd_cert)
+    os.close(fd_key)
+    try:
+        subprocess.run(
+            [
+                "openssl",
+                "pkcs12",
+                "-in",
+                caminho_pfx,
+                "-clcerts",
+                "-nokeys",
+                "-out",
+                cert_tmp,
+                "-passin",
+                f"pass:{senha}",
+            ],
+            check=True,
+            capture_output=True,
+        )
+        subprocess.run(
+            [
+                "openssl",
+                "pkcs12",
+                "-in",
+                caminho_pfx,
+                "-nocerts",
+                "-nodes",
+                "-out",
+                key_tmp,
+                "-passin",
+                f"pass:{senha}",
+            ],
+            check=True,
+            capture_output=True,
+        )
+        return cert_tmp, key_tmp
+    except subprocess.CalledProcessError as e:
+        os.unlink(cert_tmp)
+        os.unlink(key_tmp)
+        raise e
+
+
 def carregar_cas_confiaveis(ctx: ssl.SSLContext, senha: str = SENHA_KEYSTORE) -> None:
     """Carrega a CA do grupo e CAs extras (.crt, .pem, .cer, .pfx, .p12) de certs/ca/extra/."""
     Path(EXTRA_CA_DIR).mkdir(parents=True, exist_ok=True)
@@ -90,7 +136,9 @@ def carregar_cas_confiaveis(ctx: ssl.SSLContext, senha: str = SENHA_KEYSTORE) ->
             log.warning(f"Ignorando CA adicional invalida '{arquivo}': {e}")
 
 
-def build_context(senha: str = SENHA_KEYSTORE) -> ssl.SSLContext:
+def build_context(
+    pfx: str | None = None, senha: str = SENHA_KEYSTORE
+) -> ssl.SSLContext:
     """Configura o contexto TLS 1.3 com autenticacao mutua (mTLS) obrigatoria."""
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 
@@ -98,10 +146,17 @@ def build_context(senha: str = SENHA_KEYSTORE) -> ssl.SSLContext:
     ctx.minimum_version = ssl.TLSVersion.TLSv1_3
     ctx.maximum_version = ssl.TLSVersion.TLSv1_3
 
-    # certificado e chave privada do servidor
-    ctx.load_cert_chain(
-        certfile=f"{CERTS}/server/server.crt", keyfile=f"{CERTS}/server/server.key"
-    )
+    if pfx:
+        cert_tmp, key_tmp = _extrair_par_pfx(pfx, senha)
+        try:
+            ctx.load_cert_chain(certfile=cert_tmp, keyfile=key_tmp)
+        finally:
+            os.unlink(cert_tmp)
+            os.unlink(key_tmp)
+    else:
+        ctx.load_cert_chain(
+            certfile=f"{CERTS}/server/server.crt", keyfile=f"{CERTS}/server/server.key"
+        )
 
     # lista de CAs confiaveis (CA do grupo + extras)
     carregar_cas_confiaveis(ctx, senha)
@@ -118,6 +173,9 @@ def argumentos() -> argparse.Namespace:
         default="intro-crypto2026",
         help="senha dos keystores .pfx/.p12 em certs/ca/extra/",
     )
+    p.add_argument(
+        "--pfx", default=None, help="keystore .pfx/.p12 do servidor (opcional)"
+    )
     return p.parse_args()
 
 
@@ -133,7 +191,7 @@ def log_startup(ctx: ssl.SSLContext) -> None:
 
 def log_connection(conn: ssl.SSLSocket, addr: tuple) -> None:
     """Exibe CN do cliente, CA emissora e algoritmo negociado nesta conexao."""
-    cert = conn.getpeercert()
+    cert = conn.getpeercert() or {}
     cn_cliente = extrair_cn(cert.get("subject", ()))
     cn_emissor = extrair_cn(cert.get("issuer", ()))
     cifra, protocolo, bits = conn.cipher()
@@ -221,7 +279,18 @@ def handle_client(ctx: ssl.SSLContext, raw_sock: socket.socket, addr: tuple) -> 
 
 def main() -> None:
     args = argumentos()
-    ctx = build_context(args.senha)
+    try:
+        ctx = build_context(args.pfx, args.senha)
+    except subprocess.CalledProcessError as e:
+        pfx = args.pfx or f"{CERTS}/server/server.p12"
+        print(
+            f"[ERRO] Não foi possível abrir '{pfx}' com a senha fornecida.\n"
+            f"       Verifique '--senha' (openssl retornou código {e.returncode})."
+        )
+        raise SystemExit(1)
+    except (FileNotFoundError, ssl.SSLError) as e:
+        print(f"[ERRO] Falha ao carregar certificado/CA do servidor: {e}")
+        raise SystemExit(1)
     log_startup(ctx)
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
