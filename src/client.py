@@ -4,9 +4,12 @@ Cliente TLS 1.3 com autenticacao mutua (mTLS).
 
 import argparse
 import glob
+import os
 import socket
 import ssl
+import subprocess
 import sys
+import tempfile
 
 CERTS = "certs"
 PORT = 8443
@@ -36,6 +39,9 @@ def argumentos() -> argparse.Namespace:
         default=[],
         help="CA confiavel adicional (pode repetir)",
     )
+    p.add_argument("--pfx", default=None)
+    p.add_argument("--senha", default="intro-crypto2026")
+
     return p.parse_args()
 
 
@@ -53,8 +59,52 @@ def build_context(args: argparse.Namespace) -> ssl.SSLContext:
     for arquivo in extras:
         ctx.load_verify_locations(cafile=arquivo)
 
-    # Certificado e chave privada do cliente para autenticacao mutua (mTLS)
-    ctx.load_cert_chain(certfile=args.cert, keyfile=args.key)
+    # Certificado e chave privada do cliente (aceita .pfx/.p12 ou .crt + .key)
+    if args.pfx:
+        with (
+            tempfile.NamedTemporaryFile(delete=False) as f_cert,
+            tempfile.NamedTemporaryFile(delete=False) as f_key,
+        ):
+            cert_tmp, key_tmp = f_cert.name, f_key.name
+        try:
+            subprocess.run(
+                [
+                    "openssl",
+                    "pkcs12",
+                    "-in",
+                    args.pfx,
+                    "-clcerts",
+                    "-nokeys",
+                    "-out",
+                    cert_tmp,
+                    "-passin",
+                    f"pass:{args.senha}",
+                ],
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(
+                [
+                    "openssl",
+                    "pkcs12",
+                    "-in",
+                    args.pfx,
+                    "-nocerts",
+                    "-nodes",
+                    "-out",
+                    key_tmp,
+                    "-passin",
+                    f"pass:{args.senha}",
+                ],
+                check=True,
+                capture_output=True,
+            )
+            ctx.load_cert_chain(certfile=cert_tmp, keyfile=key_tmp)
+        finally:
+            os.unlink(cert_tmp)
+            os.unlink(key_tmp)
+    else:
+        ctx.load_cert_chain(certfile=args.cert, keyfile=args.key)
 
     ctx.check_hostname = True
     ctx.verify_mode = ssl.CERT_REQUIRED
@@ -67,7 +117,12 @@ def main() -> int:
 
     try:
         ctx = build_context(args)
-    except (FileNotFoundError, ssl.SSLError, OSError) as e:
+    except (
+        FileNotFoundError,
+        ssl.SSLError,
+        OSError,
+        subprocess.CalledProcessError,
+    ) as e:
         print(f"[ERRO] Falha ao carregar certificados/chaves: {e}")
         return 1
 

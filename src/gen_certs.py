@@ -29,7 +29,7 @@ def main() -> None:
         raise RuntimeError("Binário 'openssl' não encontrado no PATH do sistema.")
 
     base = Path("certs")
-    for sub in ("ca", "server", "client"):
+    for sub in ("ca", "ca/extra", "server", "client"):
         (base / sub).mkdir(parents=True, exist_ok=True)
 
     ip_local = obter_ip_local()

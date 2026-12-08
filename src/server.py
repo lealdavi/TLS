@@ -5,9 +5,14 @@ Servidor TLS 1.3 multiusuario com autenticacao mutua (mTLS).
 
 import glob
 import logging
+import os
 import socket
 import ssl
+import subprocess
+import tempfile
 import threading
+import argparse
+from pathlib import Path
 
 CERTS = "certs"
 EXTRA_CA_DIR = f"{CERTS}/ca/extra"  # basta copiar a CA adicional para esta pasta
@@ -16,6 +21,7 @@ PORT = 8443
 TIMEOUT_SEGUNDOS = 30.0  # timeout de handshake e de inatividade da conexao
 MAX_REQ_HTTP = 65536  # limite de bytes para o cabecalho HTTP (protecao basica)
 METODOS_HTTP = (b"GET ", b"POST ", b"HEAD ")
+SENHA_KEYSTORE = "intro-crypto2026"
 
 logging.basicConfig(
     level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s"
@@ -29,23 +35,62 @@ def extrair_cn(campo_cert: tuple) -> str:
     return atributos.get("commonName", "Desconhecido")
 
 
-def carregar_cas_confiaveis(ctx: ssl.SSLContext) -> None:
-    """Carrega a CA do grupo e todas as CAs extras da pasta certs/ca/extra/."""
+def _extrair_ca_pfx(caminho_pfx: str, senha: str) -> bytes:
+    """Extrai os certificados de CA tentando a senha informada e a padrao do grupo."""
+    ultimo_erro = None
+    for s in dict.fromkeys((senha, SENHA_KEYSTORE)):
+        for flag in (["-cacerts"], []):
+            try:
+                res = subprocess.run(
+                    [
+                        "openssl",
+                        "pkcs12",
+                        "-in",
+                        caminho_pfx,
+                        *flag,
+                        "-nokeys",
+                        "-passin",
+                        f"pass:{s}",
+                    ],
+                    capture_output=True,
+                    check=True,
+                )
+                if b"BEGIN CERTIFICATE" in res.stdout:
+                    return res.stdout
+            except subprocess.CalledProcessError as e:
+                ultimo_erro = e
+    raise ultimo_erro or ValueError(f"Nenhum certificado encontrado em {caminho_pfx}")
+
+
+def carregar_cas_confiaveis(ctx: ssl.SSLContext, senha: str = SENHA_KEYSTORE) -> None:
+    """Carrega a CA do grupo e CAs extras (.crt, .pem, .cer, .pfx, .p12) de certs/ca/extra/."""
+    Path(EXTRA_CA_DIR).mkdir(parents=True, exist_ok=True)
     ctx.load_verify_locations(cafile=f"{CERTS}/ca/trusted_bundle.crt")
     log.info("CA confiavel carregada: trusted_bundle.crt")
 
     extras = []
-    for padrao in ("*.crt", "*.pem", "*.cer"):
+    for padrao in ("*.crt", "*.pem", "*.cer", "*.pfx", "*.p12"):
         extras += glob.glob(f"{EXTRA_CA_DIR}/{padrao}")
+
     for arquivo in sorted(extras):
         try:
-            ctx.load_verify_locations(cafile=arquivo)
+            if arquivo.lower().endswith((".pfx", ".p12")):
+                pem_bytes = _extrair_ca_pfx(arquivo, senha)
+                with tempfile.NamedTemporaryFile("wb", delete=False) as tmp:
+                    tmp.write(pem_bytes)
+                    tmp_path = tmp.name
+                try:
+                    ctx.load_verify_locations(cafile=tmp_path)
+                finally:
+                    os.unlink(tmp_path)
+            else:
+                ctx.load_verify_locations(cafile=arquivo)
             log.info(f"CA adicional carregada: {arquivo}")
-        except (ssl.SSLError, OSError) as e:
+        except (ssl.SSLError, OSError, subprocess.CalledProcessError) as e:
             log.warning(f"Ignorando CA adicional invalida '{arquivo}': {e}")
 
 
-def build_context() -> ssl.SSLContext:
+def build_context(senha: str = SENHA_KEYSTORE) -> ssl.SSLContext:
     """Configura o contexto TLS 1.3 com autenticacao mutua (mTLS) obrigatoria."""
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 
@@ -59,11 +104,21 @@ def build_context() -> ssl.SSLContext:
     )
 
     # lista de CAs confiaveis (CA do grupo + extras)
-    carregar_cas_confiaveis(ctx)
+    carregar_cas_confiaveis(ctx, senha)
 
     # exige certificado valido do cliente durante o handshake (mTLS)
     ctx.verify_mode = ssl.CERT_REQUIRED
     return ctx
+
+
+def argumentos() -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="Servidor TLS 1.3 (mTLS)")
+    p.add_argument(
+        "--senha",
+        default="intro-crypto2026",
+        help="senha dos keystores .pfx/.p12 em certs/ca/extra/",
+    )
+    return p.parse_args()
 
 
 def log_startup(ctx: ssl.SSLContext) -> None:
@@ -165,7 +220,8 @@ def handle_client(ctx: ssl.SSLContext, raw_sock: socket.socket, addr: tuple) -> 
 
 
 def main() -> None:
-    ctx = build_context()
+    args = argumentos()
+    ctx = build_context(args.senha)
     log_startup(ctx)
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
